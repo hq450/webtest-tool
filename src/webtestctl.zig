@@ -117,6 +117,9 @@ pub fn main() !void {
         return error.InvalidArgument;
     };
 
+    // The peer can reply and close as soon as it reads the command.
+    const request = try std.mem.concat(gpa, u8, &.{ opts.command, "\n" });
+    defer gpa.free(request);
     var attempt: usize = 0;
     while (attempt < 2) : (attempt += 1) {
         var stream = std.net.connectUnixSocket(opts.socket_path) catch |err| {
@@ -128,14 +131,7 @@ pub fn main() !void {
         };
         defer stream.close();
 
-        writeAll(stream, opts.command) catch |err| {
-            if (err == error.BrokenPipe and attempt == 0) {
-                std.Thread.sleep(200 * std.time.ns_per_ms);
-                continue;
-            }
-            return err;
-        };
-        writeAll(stream, "\n") catch |err| {
+        writeAll(stream, request) catch |err| {
             if (err == error.BrokenPipe and attempt == 0) {
                 std.Thread.sleep(200 * std.time.ns_per_ms);
                 continue;
