@@ -28,7 +28,8 @@ EOF
 find_latest_zig() {
     local candidates=()
     if [[ -n "${ZIG:-}" ]]; then
-        candidates+=("$ZIG")
+        printf '%s\n' "$ZIG"
+        return
     fi
     if command -v zig >/dev/null 2>&1; then
         candidates+=("$(command -v zig)")
@@ -144,6 +145,13 @@ build_target() {
             echo "==> skipping UPX for $name (host helper only)"
         else
             upx_bin="$UPX_BIN"
+            if [[ "$name" == armv5te ]]; then
+                # The UPX 5 ARM loader fails before main on Linux 2.6.36.
+                upx_bin="${UPX_4_2_4:-upx-4.2.4}"
+                local banner
+                banner=$("$upx_bin" --version) || return 1
+                [[ "${banner%%$'\n'*}" == "upx 4.2.4" ]] || { echo "armv5te requires UPX 4.2.4" >&2; return 1; }
+            fi
             echo "==> packing $name with $(basename "$upx_bin")"
             "$upx_bin" --lzma --ultra-brute "$output"
             "$upx_bin" --lzma --ultra-brute "$ctl_output"
