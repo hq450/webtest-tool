@@ -50,9 +50,9 @@ const ProbeSeries = struct {
         }
     }
 
-    fn reopen(self: *ProbeSeries) !void {
+    fn reopenWithTimeout(self: *ProbeSeries, timeout_ms: u32) !void {
         self.close();
-        self.opened = try openSocks5Stream(self.allocator, self.parsed, self.proxy_text, self.timeout_ms);
+        self.opened = try openSocks5Stream(self.allocator, self.parsed, self.proxy_text, timeout_ms);
     }
 };
 
@@ -99,6 +99,7 @@ const WebtestConfig = struct {
     batch_id: []u8,
     url: []u8,
     timeout_ms: u32,
+    retry_timeout_ms: u32,
     warmup: u8,
     attempts: u8,
     concurrency: u16,
@@ -357,15 +358,29 @@ fn makeProbeFailure(allocator: std.mem.Allocator, test_port: u16, err_text: []co
     };
 }
 
-fn probeNeedsRetry(current_ms: u32, previous_ms: ?u32) bool {
-    const prev = previous_ms orelse return false;
-    const limit_a = prev +| 100;
-    const limit_b = prev +| (prev / 2);
-    const limit = @max(limit_a, limit_b);
-    return current_ms > limit;
+fn responseRequestsClose(head: []const u8) bool {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "connection")) continue;
+        const val = line[colon + 1 ..];
+        var tokens = std.mem.splitScalar(u8, val, ',');
+        while (tokens.next()) |tok| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, tok, " \t"), "close")) return true;
+        }
+    }
+    return false;
 }
 
-fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocator, parsed: ParsedUrl, opened: *OpenedStream, timeout_ms: u32, close_after: bool) !ProbeResult {
+const StreamAttemptOutcome = struct {
+    result: ProbeResult,
+    server_closed: bool,
+};
+
+fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocator, parsed: ParsedUrl, opened: *OpenedStream, timeout_ms: u32, close_after: bool) !StreamAttemptOutcome {
     var timer = try std.time.Timer.start();
     const req = try std.fmt.allocPrint(
         arena,
@@ -378,44 +393,53 @@ fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocato
     const code = try parseStatusCode(head);
 
     return .{
-        .ok = code >= 200 and code < 400,
-        .status_code = code,
-        .elapsed_ms = elapsed_ms,
-        .remote_addr = try allocator.dupe(u8, opened.remote_addr),
-        .err_text = try allocator.dupe(u8, if (code >= 200 and code < 400) "ok" else "bad-status"),
+        .result = .{
+            .ok = code >= 200 and code < 400,
+            .status_code = code,
+            .elapsed_ms = elapsed_ms,
+            .remote_addr = try allocator.dupe(u8, opened.remote_addr),
+            .err_text = try allocator.dupe(u8, if (code >= 200 and code < 400) "ok" else "bad-status"),
+        },
+        .server_closed = responseRequestsClose(head),
     };
 }
 
-fn doSingleSeriesAttempt(allocator: std.mem.Allocator, series: *ProbeSeries, close_after: bool) !ProbeResult {
+fn doSingleSeriesAttempt(allocator: std.mem.Allocator, series: *ProbeSeries, timeout_ms: u32, close_after: bool) !ProbeResult {
     const was_fresh = series.opened == null;
     if (was_fresh) {
-        try series.reopen();
+        try series.reopenWithTimeout(timeout_ms);
     }
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    return doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, series.timeout_ms, close_after) catch |err| {
+    const outcome = doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, timeout_ms, close_after) catch |err| {
         if (was_fresh or err == error.Timeout) {
             series.close();
             return err;
         }
-        series.reopen() catch return err;
-        return doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, series.timeout_ms, close_after);
+        series.reopenWithTimeout(timeout_ms) catch return err;
+        const retry_outcome = doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, timeout_ms, close_after) catch |retry_err| {
+            series.close();
+            return retry_err;
+        };
+        if (close_after or retry_outcome.server_closed) series.close();
+        return retry_outcome.result;
     };
+    if (close_after or outcome.server_closed) series.close();
+    return outcome.result;
 }
 
-fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, timeout_ms: u32, warmup: u8, attempts: u8, previous_latency_ms: ?u32) !ProbeResult {
+fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, timeout_ms: u32, retry_timeout_ms: u32, warmup: u8, attempts: u8) !ProbeResult {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const parsed = try parseHttpUrl(arena, url);
     const effective_attempts: u8 = if (attempts == 0) 1 else attempts;
-    const base_attempts: u8 = if (previous_latency_ms != null and effective_attempts > 1) 1 else effective_attempts;
-    const total_rounds: usize = @as(usize, warmup) + @as(usize, base_attempts);
+    const effective_retry_timeout_ms: u32 = if (retry_timeout_ms > timeout_ms) retry_timeout_ms else timeout_ms *| 2;
     var best: ?ProbeResult = null;
     var last_err: ?[]const u8 = null;
-    var consecutive_timeouts: usize = 0;
+    var measure_timeout_ms: u32 = timeout_ms;
     const proxy_text = try std.fmt.allocPrint(arena, "socks5://127.0.0.1:{d}", .{test_port});
 
     var series = ProbeSeries{
@@ -426,44 +450,79 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
     };
     defer series.close();
 
-    var round: usize = 0;
-    while (round < total_rounds) : (round += 1) {
-        const close_after = round + 1 >= total_rounds and previous_latency_ms == null;
-        const res = doSingleSeriesAttempt(allocator, &series, close_after) catch |err| {
-            last_err = @errorName(err);
-            if (err == error.Timeout) {
-                consecutive_timeouts += 1;
-                if (best == null and consecutive_timeouts >= 2) break;
+    // Stage 1: Warmup with extended-timeout retry on failure.
+    // If both initial warmup and extended retry fail, treat immediately as true failure/timeout.
+    var w: usize = 0;
+    while (w < warmup) : (w += 1) {
+        var warmup_ok = false;
+        if (doSingleSeriesAttempt(allocator, &series, timeout_ms, false)) |res| {
+            if (res.ok) {
+                warmup_ok = true;
             } else {
-                consecutive_timeouts = 0;
+                last_err = res.err_text;
             }
-            continue;
-        };
+        } else |err| {
+            last_err = @errorName(err);
+        }
 
+        if (!warmup_ok) {
+            series.close();
+            if (doSingleSeriesAttempt(allocator, &series, effective_retry_timeout_ms, false)) |retry_res| {
+                if (retry_res.ok) {
+                    warmup_ok = true;
+                    measure_timeout_ms = effective_retry_timeout_ms;
+                } else {
+                    last_err = retry_res.err_text;
+                }
+            } else |retry_err| {
+                last_err = @errorName(retry_err);
+            }
+        }
+
+        if (!warmup_ok) {
+            return makeProbeFailure(allocator, test_port, last_err orelse "failed");
+        }
+    }
+
+    // Stage 2: Measured attempts on the warm keep-alive connection, taking the minimum RTT.
+    var consecutive_timeouts: usize = 0;
+    var attempt_idx: usize = 0;
+    while (attempt_idx < effective_attempts) : (attempt_idx += 1) {
+        const close_after = (attempt_idx + 1 >= effective_attempts);
+        var attempt_res: ?ProbeResult = null;
+        if (doSingleSeriesAttempt(allocator, &series, measure_timeout_ms, close_after)) |res| {
+            attempt_res = res;
+        } else |err| {
+            last_err = @errorName(err);
+            // If warmup was disabled, grant the first attempt a single extended-timeout retry.
+            if (warmup == 0 and attempt_idx == 0 and effective_retry_timeout_ms > measure_timeout_ms) {
+                series.close();
+                if (doSingleSeriesAttempt(allocator, &series, effective_retry_timeout_ms, close_after)) |retry_res| {
+                    measure_timeout_ms = effective_retry_timeout_ms;
+                    attempt_res = retry_res;
+                } else |retry_err| {
+                    last_err = @errorName(retry_err);
+                    return makeProbeFailure(allocator, test_port, last_err orelse "failed");
+                }
+            } else {
+                if (err == error.Timeout) {
+                    consecutive_timeouts += 1;
+                    if (best == null and consecutive_timeouts >= 2) break;
+                } else {
+                    consecutive_timeouts = 0;
+                }
+                continue;
+            }
+        }
+
+        const res = attempt_res.?;
         consecutive_timeouts = 0;
-        if (round < warmup) continue;
         if (res.ok) {
             if (best == null or res.elapsed_ms < best.?.elapsed_ms) {
                 best = res;
             }
         } else {
             last_err = res.err_text;
-        }
-    }
-
-    if (previous_latency_ms != null and effective_attempts > base_attempts and !(best == null and consecutive_timeouts >= 2)) {
-        if (best == null or probeNeedsRetry(best.?.elapsed_ms, previous_latency_ms)) {
-            const res = doSingleSeriesAttempt(allocator, &series, true) catch |err| {
-                last_err = @errorName(err);
-                return makeProbeFailure(allocator, test_port, last_err.?);
-            };
-            if (res.ok) {
-                if (best == null or res.elapsed_ms < best.?.elapsed_ms) {
-                    best = res;
-                }
-            } else {
-                last_err = res.err_text;
-            }
         }
     }
 
@@ -652,6 +711,7 @@ fn parseConfigFile(allocator: std.mem.Allocator, path: []const u8) !WebtestConfi
         .number_string => |v| try parseU32(v),
         else => return error.InvalidConfig,
     };
+    const retry_timeout_ms = (try parseOptionalU32(obj, "retry_timeout_ms")) orelse (timeout_ms *| 2);
     const warmup = switch (obj.get("warmup") orelse return error.InvalidConfig) {
         .integer => |v| @as(u8, @intCast(v)),
         .number_string => |v| try parseU8(v),
@@ -674,6 +734,7 @@ fn parseConfigFile(allocator: std.mem.Allocator, path: []const u8) !WebtestConfi
         .batch_id = batch_id,
         .url = url,
         .timeout_ms = timeout_ms,
+        .retry_timeout_ms = retry_timeout_ms,
         .warmup = warmup,
         .attempts = attempts,
         .concurrency = concurrency,
@@ -978,7 +1039,7 @@ fn processTarget(state: *State, idx: usize) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const probe = probePort(arena, cfg.url, cfg.targets[idx].test_port, cfg.timeout_ms, cfg.warmup, cfg.attempts, cfg.targets[idx].previous_latency_ms) catch |err| blk: {
+    const probe = probePort(arena, cfg.url, cfg.targets[idx].test_port, cfg.timeout_ms, cfg.retry_timeout_ms, cfg.warmup, cfg.attempts) catch |err| blk: {
         state.mutex.lock();
         result = &state.results[idx];
         result.state = if (err == ProbeError.Timeout) "timeout" else "failed";
