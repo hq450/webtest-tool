@@ -387,13 +387,18 @@ fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocato
 }
 
 fn doSingleSeriesAttempt(allocator: std.mem.Allocator, series: *ProbeSeries, close_after: bool) !ProbeResult {
-    if (series.opened == null) {
+    const was_fresh = series.opened == null;
+    if (was_fresh) {
         try series.reopen();
     }
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     return doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, series.timeout_ms, close_after) catch |err| {
+        if (was_fresh or err == error.Timeout) {
+            series.close();
+            return err;
+        }
         series.reopen() catch return err;
         return doSingleAttemptOnStream(allocator, arena, series.parsed, &series.opened.?, series.timeout_ms, close_after);
     };
@@ -410,6 +415,7 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
     const total_rounds: usize = @as(usize, warmup) + @as(usize, base_attempts);
     var best: ?ProbeResult = null;
     var last_err: ?[]const u8 = null;
+    var consecutive_timeouts: usize = 0;
     const proxy_text = try std.fmt.allocPrint(arena, "socks5://127.0.0.1:{d}", .{test_port});
 
     var series = ProbeSeries{
@@ -425,9 +431,16 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
         const close_after = round + 1 >= total_rounds and previous_latency_ms == null;
         const res = doSingleSeriesAttempt(allocator, &series, close_after) catch |err| {
             last_err = @errorName(err);
+            if (err == error.Timeout) {
+                consecutive_timeouts += 1;
+                if (best == null and consecutive_timeouts >= 2) break;
+            } else {
+                consecutive_timeouts = 0;
+            }
             continue;
         };
 
+        consecutive_timeouts = 0;
         if (round < warmup) continue;
         if (res.ok) {
             if (best == null or res.elapsed_ms < best.?.elapsed_ms) {
@@ -438,7 +451,7 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
         }
     }
 
-    if (previous_latency_ms != null and effective_attempts > base_attempts) {
+    if (previous_latency_ms != null and effective_attempts > base_attempts and !(best == null and consecutive_timeouts >= 2)) {
         if (best == null or probeNeedsRetry(best.?.elapsed_ms, previous_latency_ms)) {
             const res = doSingleSeriesAttempt(allocator, &series, true) catch |err| {
                 last_err = @errorName(err);
