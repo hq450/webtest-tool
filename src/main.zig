@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 
 const version = build_options.version;
 const debug_log_path = "/tmp/webtest-tool.debug.log";
+var debug_enabled: bool = false;
 
 const ProbeError = error{
     UnsupportedScheme,
@@ -128,11 +129,32 @@ const State = struct {
     phase: Phase = .idle,
     stop_requested: bool = false,
     worker_active: bool = false,
+    is_daemon: bool = false,
+    last_snapshot_ms: i64 = 0,
     last_error: ?[]u8 = null,
     config: ?WebtestConfig = null,
     results: []TargetResult = &.{},
+    output_stream_file: ?std.fs.File = null,
+    legacy_result_handle: ?std.fs.File = null,
+    legacy_stream_handle: ?std.fs.File = null,
+
+    fn closeStreamHandles(self: *State) void {
+        if (self.output_stream_file) |f| {
+            f.close();
+            self.output_stream_file = null;
+        }
+        if (self.legacy_result_handle) |f| {
+            f.close();
+            self.legacy_result_handle = null;
+        }
+        if (self.legacy_stream_handle) |f| {
+            f.close();
+            self.legacy_stream_handle = null;
+        }
+    }
 
     fn clear(self: *State) void {
+        self.closeStreamHandles();
         if (self.config) |cfg| {
             self.allocator.free(cfg.batch_id);
             self.allocator.free(cfg.url);
@@ -187,6 +209,7 @@ fn printUsage() void {
 }
 
 fn debugLog(comptime fmt: []const u8, args: anytype) void {
+    if (!debug_enabled) return;
     var file = std.fs.cwd().createFile(debug_log_path, .{ .truncate = false }) catch return;
     defer file.close();
     file.seekFromEnd(0) catch return;
@@ -685,16 +708,19 @@ fn parseConfigFile(allocator: std.mem.Allocator, path: []const u8) !WebtestConfi
         .string => |v| try allocator.dupe(u8, v),
         else => return error.InvalidConfig,
     };
-    const output_stream = switch (obj.get("output_stream") orelse return error.InvalidConfig) {
+    const output_stream = if (obj.get("output_stream")) |value| switch (value) {
+        .null => try allocator.dupe(u8, ""),
         .string => |v| try allocator.dupe(u8, v),
         else => return error.InvalidConfig,
-    };
+    } else try allocator.dupe(u8, "");
     const legacy_result_file = if (obj.get("legacy_result_file")) |value| switch (value) {
-        .string => |v| try allocator.dupe(u8, v),
+        .null => null,
+        .string => |v| if (v.len == 0) null else try allocator.dupe(u8, v),
         else => return error.InvalidConfig,
     } else null;
     const legacy_stream_file = if (obj.get("legacy_stream_file")) |value| switch (value) {
-        .string => |v| try allocator.dupe(u8, v),
+        .null => null,
+        .string => |v| if (v.len == 0) null else try allocator.dupe(u8, v),
         else => return error.InvalidConfig,
     } else null;
     const legacy_emit_stop = if (obj.get("legacy_emit_stop")) |value|
@@ -838,12 +864,32 @@ fn parseTargetsPlan(allocator: std.mem.Allocator, obj: std.json.ObjectMap, defau
     return .{ .groups = groups, .targets = targets };
 }
 
+fn openAppendFile(path: []const u8) !std.fs.File {
+    const fd = try std.posix.open(path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+    }, 0o644);
+    return .{ .handle = fd };
+}
+
+fn writeLineAtomic(file: std.fs.File, line: []const u8) !void {
+    var stack_buf: [512]u8 = undefined;
+    if (line.len + 1 <= stack_buf.len) {
+        @memcpy(stack_buf[0..line.len], line);
+        stack_buf[line.len] = '\n';
+        try file.writeAll(stack_buf[0 .. line.len + 1]);
+    } else {
+        try file.writeAll(line);
+        try file.writeAll("\n");
+    }
+}
+
 fn appendJsonlLine(path: []const u8, line: []const u8) !void {
-    var file = try std.fs.cwd().createFile(path, .{ .truncate = false });
+    if (path.len == 0) return;
+    var file = try openAppendFile(path);
     defer file.close();
-    try file.seekFromEnd(0);
-    try file.writeAll(line);
-    try file.writeAll("\n");
+    try writeLineAtomic(file, line);
 }
 
 fn writeTextFile(path: []const u8, bytes: []const u8) !void {
@@ -891,77 +937,109 @@ fn writeSnapshot(state: *State) !void {
     }, .{ .whitespace = .indent_2 }, &writer.writer);
     try writer.writer.writeByte('\n');
     try writeTextFile(cfg.output_json, writer.written());
+    state.last_snapshot_ms = nowMs();
     debugLog("writeSnapshot ok", .{});
+}
+
+fn maybeWriteIntermediateSnapshot(state: *State) void {
+    if (!state.is_daemon) return;
+    state.mutex.lock();
+    const should_write = (nowMs() - state.last_snapshot_ms) >= 2000;
+    state.mutex.unlock();
+    if (should_write) {
+        writeSnapshot(state) catch {};
+    }
 }
 
 fn appendEvent(state: *State, line: []const u8) void {
     state.mutex.lock();
     defer state.mutex.unlock();
     const cfg = state.config orelse return;
-    appendJsonlLine(cfg.output_stream, line) catch {};
+    if (cfg.output_stream.len == 0) return;
+    if (state.output_stream_file) |f| {
+        writeLineAtomic(f, line) catch {};
+    } else {
+        appendJsonlLine(cfg.output_stream, line) catch {};
+    }
 }
 
 fn appendLegacyLine(state: *State, line: []const u8) void {
     state.mutex.lock();
     defer state.mutex.unlock();
     const cfg = state.config orelse return;
-    if (cfg.legacy_result_file) |path| appendJsonlLine(path, line) catch {};
-    if (cfg.legacy_stream_file) |path| appendJsonlLine(path, line) catch {};
+    if (state.legacy_result_handle) |f| {
+        writeLineAtomic(f, line) catch {};
+    } else if (cfg.legacy_result_file) |path| {
+        appendJsonlLine(path, line) catch {};
+    }
+    if (state.legacy_stream_handle) |f| {
+        writeLineAtomic(f, line) catch {};
+    } else if (cfg.legacy_stream_file) |path| {
+        appendJsonlLine(path, line) catch {};
+    }
 }
 
 fn emitTestingState(state: *State, result: *TargetResult) void {
+    const cfg = state.config orelse return;
     var arena_state = std.heap.ArenaAllocator.init(state.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var event_writer: std.Io.Writer.Allocating = .init(arena);
-    defer event_writer.deinit();
-    std.json.Stringify.value(.{
-        .type = "state",
-        .group = result.group,
-        .id = result.id,
-        .identity = result.identity,
-        .test_port = result.test_port,
-        .state = result.state,
-        .updated_at_ms = result.updated_at_ms,
-    }, .{}, &event_writer.writer) catch {};
-    appendEvent(state, event_writer.written());
+    if (cfg.output_stream.len != 0) {
+        var event_writer: std.Io.Writer.Allocating = .init(arena);
+        defer event_writer.deinit();
+        std.json.Stringify.value(.{
+            .type = "state",
+            .group = result.group,
+            .id = result.id,
+            .identity = result.identity,
+            .test_port = result.test_port,
+            .state = result.state,
+            .updated_at_ms = result.updated_at_ms,
+        }, .{}, &event_writer.writer) catch {};
+        appendEvent(state, event_writer.written());
+    }
 
-    const line = std.fmt.allocPrint(arena, "{s}>testing...", .{result.id}) catch "";
-    if (line.len != 0) appendLegacyLine(state, line);
+    if (cfg.legacy_result_file != null or cfg.legacy_stream_file != null) {
+        var line_buf: [96]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "{s}>testing...", .{result.id}) catch "";
+        if (line.len != 0) appendLegacyLine(state, line);
+    }
 }
 
 fn emitFinalResult(state: *State, result: *TargetResult) void {
+    const cfg = state.config orelse return;
     var arena_state = std.heap.ArenaAllocator.init(state.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var event_writer: std.Io.Writer.Allocating = .init(arena);
-    defer event_writer.deinit();
-    std.json.Stringify.value(.{
-        .type = "result",
-        .group = result.group,
-        .id = result.id,
-        .identity = result.identity,
-        .test_port = result.test_port,
-        .state = result.state,
-        .latency_ms = result.latency_ms,
-        .response_code = result.response_code,
-        .updated_at_ms = result.updated_at_ms,
-    }, .{}, &event_writer.writer) catch {};
-    appendEvent(state, event_writer.written());
+    if (cfg.output_stream.len != 0) {
+        var event_writer: std.Io.Writer.Allocating = .init(arena);
+        defer event_writer.deinit();
+        std.json.Stringify.value(.{
+            .type = "result",
+            .group = result.group,
+            .id = result.id,
+            .identity = result.identity,
+            .test_port = result.test_port,
+            .state = result.state,
+            .latency_ms = result.latency_ms,
+            .response_code = result.response_code,
+            .updated_at_ms = result.updated_at_ms,
+        }, .{}, &event_writer.writer) catch {};
+        appendEvent(state, event_writer.written());
+    }
 
-    if (std.mem.eql(u8, result.state, "ok") and result.latency_ms != null) {
-        const line = std.fmt.allocPrint(arena, "{s}>{d}", .{ result.id, result.latency_ms.? }) catch "";
-        if (line.len != 0) appendLegacyLine(state, line);
-    } else if (std.mem.eql(u8, result.state, "timeout")) {
-        const line = std.fmt.allocPrint(arena, "{s}>timeout", .{result.id}) catch "";
-        if (line.len != 0) appendLegacyLine(state, line);
-    } else if (std.mem.eql(u8, result.state, "stopped")) {
-        const line = std.fmt.allocPrint(arena, "{s}>stopped", .{result.id}) catch "";
-        if (line.len != 0) appendLegacyLine(state, line);
-    } else {
-        const line = std.fmt.allocPrint(arena, "{s}>failed", .{result.id}) catch "";
+    if (cfg.legacy_result_file != null or cfg.legacy_stream_file != null) {
+        var line_buf: [96]u8 = undefined;
+        const line = if (std.mem.eql(u8, result.state, "ok") and result.latency_ms != null)
+            std.fmt.bufPrint(&line_buf, "{s}>{d}", .{ result.id, result.latency_ms.? }) catch ""
+        else if (std.mem.eql(u8, result.state, "timeout"))
+            std.fmt.bufPrint(&line_buf, "{s}>timeout", .{result.id}) catch ""
+        else if (std.mem.eql(u8, result.state, "stopped"))
+            std.fmt.bufPrint(&line_buf, "{s}>stopped", .{result.id}) catch ""
+        else
+            std.fmt.bufPrint(&line_buf, "{s}>failed", .{result.id}) catch "";
         if (line.len != 0) appendLegacyLine(state, line);
     }
 }
@@ -980,7 +1058,7 @@ fn processTarget(state: *State, idx: usize) void {
         result.updated_at_ms = nowMs();
         state.mutex.unlock();
         emitFinalResult(state, result);
-        writeSnapshot(state) catch {};
+        maybeWriteIntermediateSnapshot(state);
         return;
     }
     state.mutex.unlock();
@@ -998,7 +1076,7 @@ fn processTarget(state: *State, idx: usize) void {
             result.err_text = state.allocator.dupe(u8, "HookStartFailed") catch null;
             state.mutex.unlock();
             emitFinalResult(state, result);
-            writeSnapshot(state) catch {};
+            maybeWriteIntermediateSnapshot(state);
             return;
         }
         if (target.wait_port) |wait_port| {
@@ -1019,7 +1097,7 @@ fn processTarget(state: *State, idx: usize) void {
                 result.err_text = state.allocator.dupe(u8, "HookWaitTimeout") catch null;
                 state.mutex.unlock();
                 emitFinalResult(state, result);
-                writeSnapshot(state) catch {};
+                maybeWriteIntermediateSnapshot(state);
                 return;
             }
             debugLog("target {s} wait port ready", .{result.id});
@@ -1032,7 +1110,7 @@ fn processTarget(state: *State, idx: usize) void {
     result.updated_at_ms = nowMs();
     state.mutex.unlock();
     emitTestingState(state, result);
-    writeSnapshot(state) catch {};
+    maybeWriteIntermediateSnapshot(state);
     debugLog("probe start port={d}", .{cfg.targets[idx].test_port});
 
     var arena_state = std.heap.ArenaAllocator.init(state.allocator);
@@ -1077,7 +1155,7 @@ fn processTarget(state: *State, idx: usize) void {
     }
 
     emitFinalResult(state, &state.results[idx]);
-    writeSnapshot(state) catch {};
+    maybeWriteIntermediateSnapshot(state);
 }
 
 fn workerThread(state: *State, next_index: *std.atomic.Value(usize), start_index: usize, end_index: usize) void {
@@ -1133,9 +1211,26 @@ fn workerMain(state: *State) void {
     state.phase = .running;
     state.stop_requested = false;
     state.worker_active = true;
+    state.closeStreamHandles();
+    if (cfg.output_stream.len != 0) {
+        state.output_stream_file = openAppendFile(cfg.output_stream) catch null;
+    }
+    if (cfg.legacy_result_file) |path| {
+        state.legacy_result_handle = openAppendFile(path) catch null;
+    }
+    if (cfg.legacy_stream_file) |path| {
+        state.legacy_stream_handle = openAppendFile(path) catch null;
+    }
     state.mutex.unlock();
+    defer {
+        state.mutex.lock();
+        state.closeStreamHandles();
+        state.mutex.unlock();
+    }
 
-    writeSnapshot(state) catch {};
+    if (state.is_daemon) {
+        writeSnapshot(state) catch {};
+    }
 
     for (cfg.groups) |group| {
         state.mutex.lock();
@@ -1157,21 +1252,23 @@ fn workerMain(state: *State) void {
         appendLegacyLine(state, "stop>stop");
     }
 
-    var done_arena_state = std.heap.ArenaAllocator.init(state.allocator);
-    defer done_arena_state.deinit();
-    var event_writer: std.Io.Writer.Allocating = .init(done_arena_state.allocator());
-    defer event_writer.deinit();
-    std.json.Stringify.value(.{
-        .type = "done",
-        .phase = @tagName(state.phase),
-        .updated_at_ms = nowMs(),
-    }, .{}, &event_writer.writer) catch {};
-    appendEvent(state, event_writer.written());
+    if (cfg.output_stream.len != 0) {
+        var done_arena_state = std.heap.ArenaAllocator.init(state.allocator);
+        defer done_arena_state.deinit();
+        var event_writer: std.Io.Writer.Allocating = .init(done_arena_state.allocator());
+        defer event_writer.deinit();
+        std.json.Stringify.value(.{
+            .type = "done",
+            .phase = @tagName(state.phase),
+            .updated_at_ms = nowMs(),
+        }, .{}, &event_writer.writer) catch {};
+        appendEvent(state, event_writer.written());
+    }
 }
 
 fn runBatchOnce(allocator: std.mem.Allocator, config_path: []const u8) !void {
     debugLog("runBatchOnce config={s}", .{config_path});
-    var state = State{ .allocator = allocator };
+    var state = State{ .allocator = allocator, .is_daemon = true };
     defer state.clear();
 
     state.config = try parseConfigFile(state.allocator, config_path);
@@ -1276,7 +1373,7 @@ fn runWebtestd(allocator: std.mem.Allocator, socket_path: []const u8) !void {
         std.fs.cwd().deleteFile(socket_path) catch {};
     }
 
-    var state = State{ .allocator = allocator };
+    var state = State{ .allocator = allocator, .is_daemon = true };
     defer state.clear();
 
     while (true) {
@@ -1316,6 +1413,9 @@ fn runWebtestd(allocator: std.mem.Allocator, socket_path: []const u8) !void {
 }
 
 pub fn main() !void {
+    if (std.posix.getenv("WEBTEST_DEBUG")) |v| {
+        debug_enabled = std.mem.eql(u8, v, "1");
+    }
     const allocator = std.heap.c_allocator;
     const argv = try std.process.argsAlloc(allocator);
     defer std.process.argsFree(allocator, argv);
