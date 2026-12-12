@@ -14,6 +14,9 @@ const ProbeError = error{
     SocksVersion,
     SocksAuth,
     SocksConnect,
+    SocksRefused,
+    SocksUnreachable,
+    SocksRejected,
     HeaderTooLarge,
     UnexpectedEof,
     Timeout,
@@ -319,7 +322,14 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
     var header: [4]u8 = undefined;
     try readExactTimeout(stream, &header, timeout_ms);
     if (header[0] != 0x05) return ProbeError.SocksVersion;
-    if (header[1] != 0x00) return ProbeError.SocksConnect;
+    if (header[1] != 0x00) {
+        return switch (header[1]) {
+            0x03, 0x04 => ProbeError.SocksUnreachable,
+            0x05 => ProbeError.SocksRefused,
+            0x02, 0x07, 0x08 => ProbeError.SocksRejected,
+            else => ProbeError.SocksConnect,
+        };
+    }
 
     switch (header[3]) {
         0x01 => {
@@ -358,8 +368,18 @@ fn readHttpResponseHead(allocator: std.mem.Allocator, stream: std.net.Stream, ti
         try buf.appendSlice(allocator, temp[0..n]);
         if (std.mem.indexOf(u8, buf.items, "\r\n\r\n") != null) break;
     }
-    if (std.mem.indexOf(u8, buf.items, "\r\n\r\n") == null) return ProbeError.HeaderTooLarge;
+    if (std.mem.indexOf(u8, buf.items, "\r\n\r\n") == null) {
+        return if (buf.items.len >= 16 * 1024) ProbeError.HeaderTooLarge else ProbeError.UnexpectedEof;
+    }
     return try buf.toOwnedSlice(allocator);
+}
+
+fn isRetryableWarmupError(err_name: []const u8) bool {
+    return std.mem.eql(u8, err_name, "Timeout") or
+        std.mem.eql(u8, err_name, "ConnectionResetByPeer") or
+        std.mem.eql(u8, err_name, "BrokenPipe") or
+        std.mem.eql(u8, err_name, "UnexpectedEof") or
+        std.mem.eql(u8, err_name, "EndOfStream");
 }
 
 fn parseStatusCode(head: []const u8) !u16 {
@@ -473,8 +493,8 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
     };
     defer series.close();
 
-    // Stage 1: Warmup with extended-timeout retry on failure.
-    // If both initial warmup and extended retry fail, treat immediately as true failure/timeout.
+    // Stage 1: Warmup with extended-timeout retry ONLY on transient failures.
+    // Definitive proxy/connect/HTTP rejections fail fast without wasting the retry window.
     var w: usize = 0;
     while (w < warmup) : (w += 1) {
         var warmup_ok = false;
@@ -488,7 +508,7 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
             last_err = @errorName(err);
         }
 
-        if (!warmup_ok) {
+        if (!warmup_ok and last_err != null and isRetryableWarmupError(last_err.?)) {
             series.close();
             if (doSingleSeriesAttempt(allocator, &series, effective_retry_timeout_ms, false)) |retry_res| {
                 if (retry_res.ok) {
@@ -517,8 +537,8 @@ fn probePort(allocator: std.mem.Allocator, url: []const u8, test_port: u16, time
             attempt_res = res;
         } else |err| {
             last_err = @errorName(err);
-            // If warmup was disabled, grant the first attempt a single extended-timeout retry.
-            if (warmup == 0 and attempt_idx == 0 and effective_retry_timeout_ms > measure_timeout_ms) {
+            // If warmup was disabled, grant the first attempt a single extended-timeout retry on transient errors.
+            if (warmup == 0 and attempt_idx == 0 and effective_retry_timeout_ms > measure_timeout_ms and isRetryableWarmupError(last_err.?)) {
                 series.close();
                 if (doSingleSeriesAttempt(allocator, &series, effective_retry_timeout_ms, close_after)) |retry_res| {
                     measure_timeout_ms = effective_retry_timeout_ms;
