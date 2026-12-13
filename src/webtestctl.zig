@@ -68,6 +68,19 @@ fn parseFollowOptions(argv: []const [:0]u8) !FollowOptions {
     };
 }
 
+fn readFileAllocCompat(allocator: std.mem.Allocator, file: std.fs.File, max_bytes: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try file.read(&chunk);
+        if (n == 0) break;
+        if (out.items.len + n > max_bytes) return error.FileTooBig;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 fn emitSnapshot(allocator: std.mem.Allocator, file_path: []const u8, prefix: []const u8, stdout: std.fs.File) !void {
     const file = std.fs.cwd().openFile(file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
@@ -75,7 +88,7 @@ fn emitSnapshot(allocator: std.mem.Allocator, file_path: []const u8, prefix: []c
     };
     defer file.close();
 
-    const data = try file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+    const data = try readFileAllocCompat(allocator, file, 8 * 1024 * 1024);
     defer allocator.free(data);
 
     var out: std.ArrayList(u8) = .empty;
@@ -147,9 +160,10 @@ fn runFollow(allocator: std.mem.Allocator, opts: FollowOptions) !void {
     var stream_exists = false;
     if (std.fs.cwd().openFile(opts.stream_path, .{})) |sf| {
         defer sf.close();
-        if (sf.stat()) |st| {
-            cur_inode = @intCast(st.inode);
-            cur_size = st.size;
+        // Use posix.fstat (fstat64) instead of sf.stat() (statx) for Linux 2.6.36 compatibility.
+        if (std.posix.fstat(sf.handle)) |st| {
+            cur_inode = @intCast(st.ino);
+            cur_size = @intCast(@max(st.size, 0));
             stream_exists = true;
         } else |_| {}
     } else |_| {}

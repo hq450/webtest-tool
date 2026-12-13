@@ -418,13 +418,34 @@ fn responseRequestsClose(head: []const u8) bool {
     return false;
 }
 
+const MonotonicTimer = struct {
+    start_ns: i128,
+
+    fn start() MonotonicTimer {
+        return .{ .start_ns = nowNs() };
+    }
+
+    fn read(self: MonotonicTimer) u64 {
+        const cur = nowNs();
+        return if (cur > self.start_ns) @intCast(cur - self.start_ns) else 0;
+    }
+
+    fn nowNs() i128 {
+        if (comptime @import("builtin").os.tag == .linux) {
+            const ts = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch return std.time.nanoTimestamp();
+            return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+        }
+        return std.time.nanoTimestamp();
+    }
+};
+
 const StreamAttemptOutcome = struct {
     result: ProbeResult,
     server_closed: bool,
 };
 
 fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocator, parsed: ParsedUrl, opened: *OpenedStream, timeout_ms: u32, close_after: bool) !StreamAttemptOutcome {
-    var timer = try std.time.Timer.start();
+    var timer = MonotonicTimer.start();
     const req = try std.fmt.allocPrint(
         arena,
         "HEAD {s} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: webtest-tool/{s}\r\nConnection: {s}\r\nAccept: */*\r\n\r\n",
