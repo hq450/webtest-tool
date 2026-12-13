@@ -148,8 +148,8 @@ build_target() {
         else
             upx_bin="$UPX_BIN"
             echo "==> packing $name with $(basename "$upx_bin")"
-            "$upx_bin" --lzma --ultra-brute "$output"
-            "$upx_bin" --lzma --ultra-brute "$ctl_output"
+            "$upx_bin" --best "$output"
+            "$upx_bin" --best "$ctl_output"
         fi
     fi
 
